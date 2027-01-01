@@ -799,6 +799,7 @@ class Candidate:
     paints: list[bytes] = field(default_factory=list)
     clay: bytes = b""
     unfinished: bool = False
+    previous_notes: str | None = None
 
 
 @dataclass
@@ -1440,6 +1441,11 @@ class Pipeline:
         kept = bool(gaps) and verdict.gap >= least
         if child.unfinished:
             kept = len(gaps) >= views and min(gaps) >= 0 and sum(gaps) > 0
+        # Do not change either line before route selection.
+        if (not own and index == 2 and request_id in (SELECT_ID + 30, SELECT_ID + 32)
+                and self.plan.lines == 2):
+            child.previous_notes = (gate_notes(verdict.notes, False)
+                                    if kept and views == len(gaps) == 2 and verdict.gap < 0 else None)
         self.gate_notes = gate_notes(verdict.notes, kept)
         return kept
 
@@ -2252,6 +2258,15 @@ class Pipeline:
                     and self.first_edit is not None and self.first_edit_warning(*self.first_edit)):
                 chosen = 1
         self.gate_notes, self.fo_pending = notes[chosen]
+        current = lines[chosen]
+        previous = current.parent
+        if (len(lines) == 2 and not self.plan.own_edits and not self.fo_pending
+                and current.previous_notes is not None and previous is not None
+                and not current.unfinished and not previous.unfinished
+                and self.first_edit_warning(previous, current, reserve_pair=True)
+                and self.prefer_previous_views(previous, current)):
+            lines[chosen] = previous
+            self.gate_notes = current.previous_notes
         self.best_so_far = lines[chosen].source
         return self.run_steps(pool, [lines[chosen]], list(self.plan.steps), list(self.plan.steps), apart, len(self.plan.steps))
 
@@ -2751,7 +2766,34 @@ class Pipeline:
         kept += [draft for draft in ordered if draft not in kept]
         return kept[:plan.draft_keep]
 
-    def first_edit_warning(self, parent: Candidate, child: Candidate) -> bool:
+    def prefer_previous_views(self, previous: Candidate, current: Candidate) -> bool:
+        """Require a strict majority of the existing views to support rollback."""
+        if len(previous.shots) != 4 or len(current.shots) != 4:
+            return False
+        try:
+            target = likeness.photo_shot(self.image)
+            if target is None:
+                return False
+
+            def measurements(candidate: Candidate) -> np.ndarray:
+                rows = []
+                size = (likeness.FRAME, likeness.FRAME)
+                for data in candidate.shots:
+                    with Image.open(io.BytesIO(data)) as im:
+                        rgb = np.asarray(im.convert("RGB").resize(size, Image.Resampling.BOX))
+                    shot = likeness.Shot(rgb, rgb.min(2) < 248)
+                    if not shot.ok:
+                        raise ValueError("Empty view")
+                    rows.append(likeness.measures(shot, target))
+                return np.asarray(rows)
+
+            gains = likeness.gains(0, measurements(current), measurements(previous))
+            return (len(gains) == 4 and np.isfinite(gains).all()
+                    and sum(gain > 0 for gain in gains) > len(gains) // 2)
+        except (OSError, ValueError, ArithmeticError):
+            return False
+
+    def first_edit_warning(self, parent: Candidate, child: Candidate, *, reserve_pair: bool = False) -> bool:
         if (self.plan.lines < 2 or compare.WORTH is None or parent.source == child.source
                 or len(parent.shots) != 4 or len(child.shots) != 4):
             return False
@@ -2765,7 +2807,12 @@ class Pipeline:
                 # room for the planned fan, shortlist, incumbent and pose pair.
                 count = len(self.plan.fan)
                 later = count + 2 * min(count, chooser.GLANCE_KEPT) + 3 * BASE_RATINGS
-                if min(self.ratings_left(a), self.ratings_left(b)) < later + 2:
+                if reserve_pair:
+                    # Reserve two fully scored finalists, the incumbent and the pose pair.
+                    count = min(count, 2)
+                    later = count + 2 * min(count, chooser.GLANCE_KEPT) + 3 * BASE_RATINGS
+                extra = 2 * BASE_RATINGS if reserve_pair else 2
+                if min(self.ratings_left(a), self.ratings_left(b)) < later + extra:
                     return False
                 return (self.with_rater(lambda r: r.fits_pair(a, b))
                         and self.rated_above("glance", a, b, 0.10)
